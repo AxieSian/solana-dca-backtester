@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Solana DCA Paper-Trading Backtester</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1 id="t-title">Solana DCA Paper-Trading Backtester</h1>
+    <p id="t-subtitle" class="sub">DCA vs lump sum vs stablecoin — same budget, real CoinGecko history, risk shown first.</p>
+  </div>
+  <div class="head-right">
+    <span id="badge" class="badge">…</span>
+    <button id="lang-en" class="lang active">EN</button>
+    <button id="lang-zh" class="lang">繁中</button>
+  </div>
+</header>
+
+<section class="panel controls">
+  <label><span data-i="token">Token (Solana ecosystem)</span>
+    <select id="coin"></select></label>
+  <label><span data-i="period">Period</span>
+    <select id="days">
+      <option value="90">90d</option>
+      <option value="180">180d</option>
+      <option value="365" selected>365d</option>
+      <option value="730">730d</option>
+    </select></label>
+  <label><span data-i="amount">Amount per buy (USD)</span>
+    <input id="amount" type="number" value="100" min="1" max="100000" step="10"></label>
+  <label><span data-i="freq">Buy every (days)</span>
+    <select id="freq">
+      <option value="1">1</option><option value="7" selected>7</option>
+      <option value="14">14</option><option value="30">30</option>
+    </select></label>
+  <label><span data-i="cost">Fee + slippage (bps/buy)</span>
+    <input id="cost" type="number" value="35" min="0" max="500" step="5"></label>
+  <button id="run" class="run">Run backtest</button>
+  <p id="assumptions" class="note"></p>
+</section>
+
+<section class="panel">
+  <h2 data-i="chart">Equity curves — identical total budget</h2>
+  <canvas id="chart" width="1760" height="520"></canvas>
+  <div class="legend">
+    <span><i class="sw dca"></i><span data-i="dca">DCA (periodic buys + cash reserve)</span></span>
+    <span><i class="sw lump"></i><span data-i="lump">Lump sum (all in day one)</span></span>
+    <span><i class="sw stable"></i><span data-i="stable">Stablecoin (cash, 0% yield)</span></span>
+  </div>
+  <p id="meta-line" class="note"></p>
+</section>
+
+<section class="panel">
+  <h2 data-i="results">Results</h2>
+  <div id="cards" class="cards"></div>
+  <div class="grid2">
+    <div>
+      <h3 data-i="risk">Risk panel — read before the returns</h3>
+      <ul id="risk-list" class="risk"></ul>
+      <h3 data-i="pool">Solana on-chain context (GeckoTerminal)</h3>
+      <p id="pool-line" class="note">…</p>
+    </div>
+    <div>
+      <h3 data-i="buys">DCA buy ledger</h3>
+      <div class="table-wrap"><table id="buys"></table></div>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <h2 data-i="journal">Decision journal</h2>
+  <p class="note" data-i="journal-note">The run is logged automatically. Add your own reasoning — would you start this plan, and what would make you stop? Saved only in your browser.</p>
+  <textarea id="journal-text" rows="4"></textarea>
+  <div class="row">
+    <button id="journal-export">Export journal (.md)</button>
+    <span id="journal-saved" class="note"></span>
+  </div>
+  <pre id="journal-log"></pre>
+</section>
+
+<footer>
+  <p id="attribution"></p>
+  <p data-i="disclaimer">Paper-trading backtest for research and education only. Past performance does not predict future results. Not financial advice. No wallet, no orders, no real funds.</p>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
