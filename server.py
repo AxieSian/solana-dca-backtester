@@ -35,6 +35,8 @@ import json
 import math
 import os
 import statistics
+import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -64,7 +66,43 @@ CG_BASE = (
 )
 GT_BASE = "https://api.geckoterminal.com/api/v2"
 
-_cache = {}  # url -> (expires_at, payload)
+_cache = {}  # url -> {"expires_at", "fetched_at", "payload"}
+_failures = {}  # url -> retry_not_before epoch (429 / error cooldown)
+_cache_lock = threading.Lock()
+CACHE_MAX_ENTRIES = 200
+UPSTREAM_COOLDOWN = 120  # seconds to leave a rate-limited upstream alone
+MAX_UPSTREAM_BYTES = 2_000_000
+
+# --- HTTP hardening (security audit 2026-12-12) ---
+CSP = ("default-src 'self'; script-src 'self'; "
+       "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
+       "connect-src 'self'; font-src 'self' data:; object-src 'none'; "
+       "base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+SECURITY_HEADERS = [
+    ("Content-Security-Policy", CSP),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+]
+_rate = {}  # ip -> [timestamps]
+_rate_lock = threading.Lock()
+RATE_LIMIT = 60  # API requests per IP per minute
+
+
+def rate_limited(ip):
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate.get(ip, []) if now - t < 60]
+        hits.append(now)
+        _rate[ip] = hits
+        if len(_rate) > 10000:  # bound memory under IP churn
+            _rate.clear()
+            _rate[ip] = hits
+        return len(hits) > RATE_LIMIT
+
+
+def log_error(context, exc):
+    print(f"[error] {context}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 # Curated Solana-ecosystem tokens (CoinGecko ids verified live 2026-12-11).
 TOKENS = [
@@ -110,19 +148,27 @@ FORCE_SAMPLE = os.environ.get("FORCE_SAMPLE_DATA", "").strip() in ("1", "true", 
 
 
 def fetch_json(url, headers=None):
-    """GET JSON with a small in-memory cache. Raises on any failure.
+    """GET JSON with a bounded cache. Returns (payload, fetched_at, stale).
 
-    Retries transient failures (429 / 5xx / timeouts) with backoff, and
-    serves a recently cached real payload (<=15 min old) if the upstream
-    still fails, so one rate-limited request does not flip a whole
-    section to fictional sample data. (Same pattern as the radar demo.)
+    Security audit 2026-12-12 (D2/R5 pattern): cache is capped and
+    pruned; upstream bodies are size-capped; a 429 is never retried —
+    the upstream is left alone for a cooldown (Retry-After honoured,
+    clamped); 5xx/timeout gets one retry. On failure, real cached
+    data <=15 min old is served with stale=True so callers label it
+    STALE, never LIVE. Raises when no usable real data exists.
     """
     now = time.time()
-    hit = _cache.get(url)
-    if hit and hit[0] > now:
-        return hit[1]
+    with _cache_lock:
+        hit = _cache.get(url)
+        cooldown_until = _failures.get(url, 0)
+    if hit and hit["expires_at"] > now:
+        return hit["payload"], hit["fetched_at"], False
+    if cooldown_until > now:
+        if hit and now - hit["fetched_at"] <= 900:
+            return hit["payload"], hit["fetched_at"], True
+        raise RuntimeError("upstream_cooldown")
     last_exc = None
-    for attempt in range(3):
+    for attempt in range(2):
         req = urllib.request.Request(
             url,
             headers={
@@ -133,16 +179,24 @@ def fetch_json(url, headers=None):
         )
         try:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            _cache[url] = (time.time() + CACHE_TTL, payload)
-            return payload
+                body = resp.read(MAX_UPSTREAM_BYTES + 1)
+            if len(body) > MAX_UPSTREAM_BYTES:
+                raise ValueError("upstream response too large")
+            payload = json.loads(body.decode("utf-8"))
+            fetched_at = time.time()
+            with _cache_lock:
+                _cache[url] = {"expires_at": fetched_at + CACHE_TTL,
+                               "fetched_at": fetched_at, "payload": payload}
+                _failures.pop(url, None)
+                if len(_cache) > CACHE_MAX_ENTRIES:  # prune oldest first
+                    for k in sorted(_cache, key=lambda k: _cache[k]["fetched_at"]
+                                    )[: len(_cache) - CACHE_MAX_ENTRIES]:
+                        del _cache[k]
+            return payload, fetched_at, False
         except Exception as exc:  # HTTPError, URLError, timeout, bad JSON
             last_exc = exc
             status = getattr(exc, "code", None)
-            if status is not None and status != 429 and status < 500:
-                break  # permanent client error: retrying will not help
-            if attempt < 2:
-                delay = 1.0 * (attempt + 1) ** 2  # 1s, then 4s
+            if status == 429:
                 retry_after = None
                 hdrs = getattr(exc, "headers", None)
                 if hdrs is not None:
@@ -150,9 +204,19 @@ def fetch_json(url, headers=None):
                         retry_after = float(hdrs.get("Retry-After"))
                     except (TypeError, ValueError):
                         retry_after = None
-                time.sleep(min(retry_after or delay, 6.0))
-    if hit and hit[0] > now - 900:  # stale-if-error: real data, <=15 min old
-        return hit[1]
+                cooldown = min(max(UPSTREAM_COOLDOWN, retry_after or 0), 1800)
+                with _cache_lock:
+                    _failures[url] = time.time() + cooldown
+                break  # do not hammer a rate-limited upstream
+            if status is not None and status < 500:
+                break  # permanent client error: retrying will not help
+            if attempt == 0:
+                time.sleep(1.0)  # transient 5xx/timeout: one retry
+    with _cache_lock:
+        _failures.setdefault(url, time.time() + UPSTREAM_COOLDOWN)
+        hit = _cache.get(url)
+    if hit and time.time() - hit["fetched_at"] <= 900:
+        return hit["payload"], hit["fetched_at"], True
     raise last_exc
 
 
@@ -272,15 +336,15 @@ def backtest(series, amount, freq_days, cost_bps):
 
 def get_backtest(coin, days, amount, freq, cost_bps):
     token = TOKEN_BY_ID.get(coin, TOKENS[0])
-    meta = {"source": "live", "coin": token, "days": days,
-            "amount": amount, "freq_days": freq, "cost_bps": cost_bps,
-            "fetched_at": datetime.now(timezone.utc).isoformat(),
-            "attribution": "Data provided by CoinGecko and GeckoTerminal"}
     if FORCE_SAMPLE:
         raise RuntimeError("FORCE_SAMPLE_DATA")
-    url = (f"{CG_BASE}/coins/{urllib.parse.quote(token['id'])}/market_chart"
+    url = (f"{CG_BASE}/coins/{urllib.parse.quote(token['id'], safe='')}/market_chart"
            f"?vs_currency=usd&days={days}")
-    payload = fetch_json(url, cg_headers())
+    payload, fetched_at, stale = fetch_json(url, cg_headers())
+    meta = {"source": "stale" if stale else "live", "coin": token, "days": days,
+            "amount": amount, "freq_days": freq, "cost_bps": cost_bps,
+            "fetched_at": datetime.fromtimestamp(fetched_at, timezone.utc).isoformat(),
+            "attribution": "Data provided by CoinGecko and GeckoTerminal"}
     series = daily_series(payload.get("prices", []))
     if len(series) < 10:
         raise RuntimeError("insufficient history returned")
@@ -291,10 +355,12 @@ def sample_backtest(coin, days, amount, freq, cost_bps, error=None):
     token = TOKEN_BY_ID.get(coin, TOKENS[0])
     s = sample()
     series = [(row[0], row[1]) for row in s["prices"]][-max(30, min(days, 365)):]
-    meta = {"source": "sample", "coin": token, "days": days,
+    if error:
+        log_error("backtest live fetch failed, serving SAMPLE", error)
+    meta = {"source": "sample", "coin": token, "days": len(series),
             "amount": amount, "freq_days": freq, "cost_bps": cost_bps,
             "fetched_at": datetime.now(timezone.utc).isoformat(),
-            "error": str(error) if error else None,
+            "error": "upstream_unavailable" if error else None,
             "attribution": "SAMPLE data (fictional) — live CoinGecko data unavailable"}
     return meta, backtest(series, amount, freq, cost_bps)
 
@@ -303,9 +369,9 @@ def get_pool(symbol):
     """Top Solana DEX pool for a symbol via GeckoTerminal (on-chain)."""
     if FORCE_SAMPLE:
         raise RuntimeError("FORCE_SAMPLE_DATA")
-    q = urllib.parse.quote(symbol)
+    q = urllib.parse.quote(symbol, safe="")
     url = f"{GT_BASE}/search/pools?query={q}&network=solana&page=1"
-    payload = fetch_json(url)
+    payload, fetched_at, stale = fetch_json(url)
     pools = payload.get("data", [])
     best = None
     for p in pools:
@@ -323,26 +389,43 @@ def get_pool(symbol):
     rel = p.get("relationships", {})
     dex = (rel.get("dex", {}).get("data", {}) or {}).get("id", "")
     vol = a.get("volume_usd", {}) or {}
+    address = a.get("address", "") or ""
     return {
-        "source": "live",
+        "source": "stale" if stale else "live",
         "name": a.get("name", ""),
         "dex": dex,
         "reserve_usd": best[0],
         "volume_24h_usd": float(vol.get("h24") or 0),
-        "address": a.get("address", ""),
-        "url": f"https://www.geckoterminal.com/solana/pools/{a.get('address','')}",
+        "address": address,
+        "fetched_at": datetime.fromtimestamp(fetched_at, timezone.utc).isoformat(),
+        "url": "https://www.geckoterminal.com/solana/pools/"
+               + urllib.parse.quote(address, safe=""),
     }
 
 
 class Handler(BaseHTTPRequestHandler):
+    server_version = "Server"
+    sys_version = ""
+    timeout = 15  # drop slow/stalled connections (slowloris guard)
+
     def log_message(self, fmt, *args):
         pass
+
+    def client_ip(self):
+        fwd = self.headers.get("X-Forwarded-For", "")
+        return fwd.split(",")[0].strip() or self.client_address[0]
+
+    def send_security_headers(self):
+        for name, value in SECURITY_HEADERS:
+            self.send_header(name, value)
 
     def send_json(self, obj, status=200):
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -353,33 +436,46 @@ class Handler(BaseHTTPRequestHandler):
         def q(name, default):
             return qs.get(name, [default])[0]
 
+        if path.startswith("/api/") and rate_limited(self.client_ip()):
+            return self.send_json({"error": "rate_limited"}, 429)
         if path == "/api/health":
-            return self.send_json({"ok": True, "key_configured": bool(CG_KEY),
-                                   "plan": CG_PLAN, "force_sample": FORCE_SAMPLE})
+            return self.send_json({"ok": True})
         if path == "/api/tokens":
             return self.send_json({"tokens": TOKENS})
         if path == "/api/backtest":
             coin = q("coin", "solana")
+            if coin not in TOKEN_BY_ID:
+                return self.send_json({"error": "bad parameters"}, 400)
             try:
-                days = min(730, max(30, int(q("days", "365"))))
-                amount = min(100000.0, max(1.0, float(q("amount", "100"))))
+                raw_days = int(q("days", "365"))
+                amount = float(q("amount", "100"))
                 freq = min(90, max(1, int(q("freq", "7"))))
-                cost_bps = min(500.0, max(0.0, float(q("cost_bps", "35"))))
+                cost_bps = float(q("cost_bps", "35"))
             except ValueError:
                 return self.send_json({"error": "bad parameters"}, 400)
+            if not (math.isfinite(amount) and math.isfinite(cost_bps)):
+                return self.send_json({"error": "bad parameters"}, 400)
+            # Snap days to fixed buckets so arbitrary values cannot be
+            # used to burn upstream quota with unique cache keys (D2).
+            days = min((90, 180, 365, 730), key=lambda d: abs(d - raw_days))
+            amount = min(100000.0, max(1.0, amount))
+            cost_bps = min(500.0, max(0.0, cost_bps))
             try:
                 meta, result = get_backtest(coin, days, amount, freq, cost_bps)
             except Exception as exc:
                 meta, result = sample_backtest(coin, days, amount, freq, cost_bps, exc)
             return self.send_json({"meta": meta, "result": result})
         if path == "/api/pool":
-            symbol = q("symbol", "SOL")[:12]
+            symbol = q("symbol", "SOL").strip().upper()
+            if symbol not in {t["symbol"] for t in TOKENS}:
+                return self.send_json({"error": "unsupported symbol"}, 400)
             try:
                 return self.send_json(get_pool(symbol))
             except Exception as exc:
+                log_error("pool live fetch failed, serving SAMPLE", exc)
                 s = sample()["pool"]
                 return self.send_json({**s, "source": "sample",
-                                       "error": str(exc)})
+                                       "error": "upstream_unavailable"})
         # static files
         if path == "/":
             path = "/index.html"
@@ -387,11 +483,19 @@ class Handler(BaseHTTPRequestHandler):
         if STATIC.resolve() not in fp.parents or not fp.is_file():
             return self.send_json({"error": "not found"}, 404)
         ctype = {".html": "text/html", ".css": "text/css",
-                 ".js": "application/javascript"}.get(fp.suffix, "text/plain")
+                 ".js": "application/javascript",
+                 ".png": "image/png", ".svg": "image/svg+xml",
+                 ".ico": "image/x-icon"}.get(fp.suffix)
+        if ctype is None:
+            return self.send_json({"error": "not found"}, 404)
         body = fp.read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type", f"{ctype}; charset=utf-8")
+        self.send_header("Content-Type",
+                         ctype + ("; charset=utf-8" if ctype.startswith(
+                             ("text/", "application/javascript")) else ""))
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
